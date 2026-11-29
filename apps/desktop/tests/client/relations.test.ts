@@ -36,14 +36,14 @@ test("relations use ownership, not fork parents, for subagents", () => {
   expect(relations.running.length + relations.previous.length).toBe(0);
 });
 
-test("subagents waiting on the user or reported by the host count as active", () => {
+test("subagents running or waiting on the user count as active", () => {
   const host = {
     running: (id: SessionId) => id === "open",
     permissionFor: (id: SessionId) => id === "approval" ? ({} as never) : undefined,
     awaitsAnswer: (id: SessionId) => id === "question",
   };
-  const active = subagentActivity(host, new Set(["queried" as SessionId]));
-  expect(["open", "approval", "question", "queried", "idle"].map((id) => active(id as SessionId))).toEqual([true, true, true, true, false]);
+  const active = subagentActivity(host);
+  expect(["open", "approval", "question", "idle"].map((id) => active(id as SessionId))).toEqual([true, true, true, false]);
 });
 
 test("a_subagent_relates_back_to_the_agent_that_spawned_it", () => {

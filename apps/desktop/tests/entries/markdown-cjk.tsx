@@ -1,6 +1,5 @@
 import { mount, Text, View } from "nsh";
 
-import { configureDesktopFonts } from "../../src/ui/fonts";
 import { Markdown } from "../../src/ui/markdown";
 
 const sample = `## 变更说明
@@ -22,5 +21,4 @@ function Entry() {
   );
 }
 
-configureDesktopFonts();
 mount(Entry);

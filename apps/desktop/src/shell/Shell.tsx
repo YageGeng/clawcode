@@ -16,7 +16,6 @@ import type { AppStore } from "../stores/app";
 import type { HostFailure, HostPhase } from "../stores/host";
 import { createPinStore } from "../stores/pins";
 import type { SettingsStore } from "../stores/settings";
-import { configureDesktopFonts } from "../ui/fonts";
 import { Tooltip } from "../ui/menu";
 import { glideNextLayout } from "../ui/motion";
 import { StatusDot } from "../ui/surface";
@@ -60,7 +59,6 @@ function configureShellWindow(): void {
 /** The window below the system title bar: the sidebar headed by navigation, and the main area (a Session, the empty
  * state, or the host's state). */
 export function Shell(props: { store: AppStore; settings: SettingsStore; remote?: RemoteStore }) {
-  configureDesktopFonts();
   configureShellWindow();
   const sidebarOpen = signal(true);
   const settingsOpen = signal(false);

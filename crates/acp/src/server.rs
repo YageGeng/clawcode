@@ -27,6 +27,7 @@ use crate::elicitation::{
 };
 use crate::extension::{
     AcpExtensionDispatcher, AcpExtensionRequest, AcpMcpUpdateNotification,
+    AcpSessionRuntimeNotification,
 };
 use crate::input::PromptInput;
 use crate::login::LoginTask;
@@ -781,6 +782,88 @@ struct ComponentContext {
     watchers: ConnectionWatchers,
     #[builder(default)]
     tool_call_history: AtomicBool,
+    /// Whether this connection already forwards Session runtime changes.
+    #[builder(default)]
+    runtime_watched: AtomicBool,
+}
+
+impl ComponentContext {
+    /// Forwards every Session's running changes to a client that asked for
+    /// them, once per connection: the current states first, then each change.
+    /// A lagging forwarder resends all states, so a missed change never sticks.
+    /// Runs after the Initialize response is queued, so no change precedes it.
+    /// A failure ends only this feed: a task error would close the connection.
+    fn watch_runtime(&self, connection: &V2ConnectionTo<Client>) {
+        if self.runtime_watched.load(Ordering::Relaxed) {
+            return;
+        }
+        let (mut changes, current) = match self.projections.watch_runtime() {
+            Ok(watch) => watch,
+            Err(error) => {
+                tracing::warn!(
+                    "failed to start ACP runtime watcher: {}",
+                    error
+                );
+                return;
+            }
+        };
+        let projections = Arc::clone(&self.projections);
+        let task_connection = connection.clone();
+        let spawned = connection.spawn(async move {
+            let mut pending = current;
+            loop {
+                for snapshot in pending.drain(..) {
+                    if let Err(error) = task_connection.send_notification(
+                        AcpSessionRuntimeNotification(snapshot),
+                    ) {
+                        tracing::warn!(
+                            "stopped ACP runtime watcher: {}",
+                            error
+                        );
+                        return Ok(());
+                    }
+                }
+                match changes.recv().await {
+                    Ok(snapshot) => pending.push(snapshot),
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(
+                        skipped,
+                    )) => {
+                        tracing::warn!(
+                            "ACP runtime watcher lagged by {} changes; resending all states",
+                            skipped
+                        );
+                        match projections.runtime_snapshot() {
+                            Ok(snapshot) => pending = snapshot,
+                            Err(error) => {
+                                tracing::warn!(
+                                    "stopped lagging ACP runtime watcher: {}",
+                                    error
+                                );
+                                return Ok(());
+                            }
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        return Ok(());
+                    }
+                }
+            }
+        });
+        match spawned {
+            Ok(()) => {
+                self.runtime_watched.store(true, Ordering::Relaxed);
+                tracing::info!(
+                    "watching Session runtime changes for this connection"
+                );
+            }
+            Err(error) => {
+                tracing::warn!(
+                    "failed to spawn ACP runtime watcher: {}",
+                    error
+                );
+            }
+        }
+    }
 }
 
 /// Mutable watcher collections shared by handlers on one ACP connection.
@@ -840,7 +923,7 @@ impl AcpServerFactory {
                     let context = Arc::clone(&context);
                     async move |request: wire::InitializeRequest,
                                 responder: Responder<wire::InitializeResponse>,
-                                _connection: V2ConnectionTo<Client>| {
+                                connection: V2ConnectionTo<Client>| {
                     let projections = Arc::clone(&context.projections);
                     let transport = context.transport;
                     let auth_methods = if transport == crate::AcpTransportKind::Remote {
@@ -918,6 +1001,11 @@ impl AcpServerFactory {
                             .unwrap_or(false);
                         context.tool_call_history.store(tool_call_history, Ordering::Relaxed);
                         tracing::debug!("negotiated ACP tool call history {}", tool_call_history);
+                        let session_runtime = request.meta.as_ref()
+                            .and_then(|meta| meta.get(ProductIdentity::ACP_NAMESPACE))
+                            .and_then(|product| product.get("sessionRuntime"))
+                            .and_then(serde_json::Value::as_bool)
+                            .unwrap_or(false);
                         let methods = [
                         AcpExtensionMethod::Tree,
                         AcpExtensionMethod::Navigate,
@@ -1002,7 +1090,11 @@ impl AcpServerFactory {
                         )
                             .auth_methods(auth_methods)
                             .meta(capabilities_meta),
-                        )
+                        )?;
+                        if session_runtime {
+                            context.watch_runtime(&connection);
+                        }
+                        Ok(())
                     }).await
                     }
                 },

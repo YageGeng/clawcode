@@ -36,11 +36,6 @@ qrcode = { workspace = true }
 # misc
 base64 = { workspace = true }
 
-[target.'cfg(target_os = "linux")'.dependencies]
-# gui
-gtk4 = { workspace = true, features = ["v4_12"] }
-pangocairo = { workspace = true }
-
 [dev-dependencies]
 # workspace crates
 protocol = { workspace = true }

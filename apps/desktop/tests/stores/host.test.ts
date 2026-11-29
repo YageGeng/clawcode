@@ -2,6 +2,7 @@ import { expect, test } from "nsh/test";
 
 import type { SessionId, SessionInfo } from "../../src/client/acp/protocol";
 import { acpPeer, MemoryTransport } from "../support/memoryTransport";
+import { ScriptedAgent } from "../support/scriptedAgent";
 import { createHostStore, LOCAL_HOST } from "../../src/stores/host";
 
 /** Two listed Sessions. */
@@ -55,20 +56,35 @@ test("diff_selections_are_scoped_to_host_and_session_and_survive_a_reconnect", a
   expect(reconnected.panels().has(id)).toBe(false);
 });
 
-test("queryRunning reads runtime without attaching the session", async () => {
-  const peer = acpPeer(sessions);
-  const host = createHostStore(LOCAL_HOST, new MemoryTransport((frame, transport) => {
-    const request = JSON.parse(frame) as { id?: number; method?: string; params?: { sessionId?: string } };
-    if (request.method === "_clawcode/session/runtime") {
-      transport.deliver(JSON.stringify({ jsonrpc: "2.0", id: request.id, result: { running: request.params?.sessionId === "s2" } }));
-      return;
-    }
-    peer(frame, transport);
-  }));
+test("host_follows_the_runs_of_sessions_it_never_opened", async () => {
+  const agent = new ScriptedAgent([{ sessionId: "s1", cwd: "/work/a" }, { sessionId: "s2", cwd: "/work/b" }]);
+  agent.running.add("s2");
+  const host = createHostStore(LOCAL_HOST, agent.transport);
   await host.start();
-  expect(await host.queryRunning("s2" as SessionId)).toBe(true);
-  expect(await host.queryRunning("s1" as SessionId)).toBe(false);
-  expect(host.session("s2" as SessionId)).toBe(undefined);
+  // The host reports what already runs at `initialize`, then each start and stop.
+  expect(host.running("s2" as SessionId)).toBe(true);
+  agent.setRunning("s2", false);
+  agent.setRunning("s1", true);
+  expect([host.running("s1" as SessionId), host.running("s2" as SessionId)]).toEqual([true, false]);
+  expect(host.session("s1" as SessionId)).toBe(undefined);
+  // A closed wire reports nothing: its last states may be stale.
+  agent.transport.end("gone");
+  expect(host.running("s1" as SessionId)).toBe(false);
+});
+
+test("an_open_session_follows_its_own_state_over_a_late_runtime_change", async () => {
+  const agent = new ScriptedAgent([{ sessionId: "s1", cwd: "/work/a" }]);
+  const host = createHostStore(LOCAL_HOST, agent.transport);
+  await host.start();
+  await host.openSession("s1" as SessionId);
+  agent.setRunning("s1", true);
+  agent.push(agent.state("s1", "running"));
+  expect(host.running("s1" as SessionId)).toBe(true);
+  // The turn ends on the Session's own stream; the host's separate runtime change has not been sent yet.
+  agent.running.delete("s1");
+  agent.push(agent.state("s1", "idle"));
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(host.running("s1" as SessionId)).toBe(false);
 });
 
 test("host_reads_the_default_session_settings_for_new_drafts", async () => {

@@ -1,6 +1,6 @@
 import { ExternalEditors } from "clawcode-backend";
 import type { OpenTarget } from "clawcode-backend";
-import { cleanup, computed, effect, Image, Scroll, signal, Text, View } from "nsh";
+import { computed, Image, Scroll, signal, Text, View } from "nsh";
 import { t } from "nsh/i18n";
 import type { JSX } from "nsh/jsx-runtime";
 
@@ -86,33 +86,11 @@ export function SessionDetails(props: {
 }) {
   const ready = computed(() => props.host.phase().kind === "ready");
   const local = computed(() => props.host.info.kind === "local");
-  const queried = signal<ReadonlySet<SessionId>>(new Set());
   const openError = signal<string | undefined>(undefined);
   const pickerOpen = signal(false);
-  let mounted = true;
-  let queryVersion = 0;
-  cleanup(() => { mounted = false; });
-
-  // Membership, not object identity: title updates must not re-query every subagent.
-  const childIds = computed(
-    () => props.host.sessions().filter((session) => session.owner?.sessionId === props.sessionId).map((session) => session.sessionId),
-    { equals: (left, right) => left.length === right.length && left.every((id, index) => id === right[index]) },
-  );
-  const parentRunning = computed(() => props.host.running(props.sessionId));
-  // Subagents are rarely open here, so ask the host which still work when the set changes or the parent starts or stops.
-  effect(() => {
-    const ids = childIds();
-    parentRunning();
-    if (!ready() || ids.length === 0) return;
-    const version = ++queryVersion;
-    const host = props.host;
-    void Promise.all(ids.map((id) => host.queryRunning(id).catch(() => false))).then((running) => {
-      if (mounted && version === queryVersion) queried.set(new Set(ids.filter((_, index) => running[index])));
-    });
-  });
   const relations = computed(() => sessionRelations(props.host.sessions(), props.sessionId,
     // An offline host's last answers may be stale, so nothing is shown as running.
-    ready() ? subagentActivity(props.host, queried()) : () => false));
+    ready() ? subagentActivity(props.host) : () => false));
 
   // A saved editor that is no longer installed falls back to the first installed editor (or the file manager).
   const activeTarget = computed(() => {

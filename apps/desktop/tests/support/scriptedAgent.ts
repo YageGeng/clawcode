@@ -21,7 +21,7 @@ export class ScriptedAgent {
   readonly sessions: ScriptedSession[];
   /** Notifications `session/resume` replays per Session before it answers. */
   readonly replays = new Map<string, UpdateParams[]>();
-  /** Which Sessions the runtime query reports as running. */
+  /** Which Sessions run; `initialize` reports them, the runtime query reads them, `setRunning` changes them. */
   readonly running = new Set<string>();
   /** The sign-in methods `initialize` advertises, and each one's status for `_clawcode/auth/status`. */
   readonly authMethods: Array<{ id: string; name: string; description?: string; status?: string }> = [];
@@ -43,6 +43,8 @@ export class ScriptedAgent {
   private turn = 0;
   private requestId = 0;
   private readonly answers = new Map<string, (result: unknown) => void>();
+  /** Whether the client asked for runtime changes in `initialize`, as the backend requires. */
+  private runtimeWatched = false;
 
   /** Creates the agent with its listed Sessions. */
   constructor(sessions: ScriptedSession[] = []) {
@@ -84,6 +86,19 @@ export class ScriptedAgent {
   /** The Session's run state. */
   state(sessionId: string, state: "running" | "idle"): UpdateParams {
     return this.update(sessionId, { sessionUpdate: "state_update", state });
+  }
+
+  /** Starts or stops a Session and tells a client that watches runtime changes, as the backend does for any Session. */
+  setRunning(sessionId: string, running: boolean): void {
+    if (running) this.running.add(sessionId);
+    else this.running.delete(sessionId);
+    if (this.runtimeWatched) this.announceRuntime(sessionId);
+  }
+
+  /** Sends one Session's `_clawcode/session/runtime_changed`. */
+  private announceRuntime(sessionId: string): void {
+    this.transport.deliver(JSON.stringify({ jsonrpc: "2.0", method: "_clawcode/session/runtime_changed",
+      params: { sessionId, running: this.running.has(sessionId) } }));
   }
 
   /** Sends one `session/update` notification. */
@@ -166,9 +181,16 @@ export class ScriptedAgent {
       return;
     }
     switch (message.method) {
-      case "initialize":
-        return this.respond(id, { protocolVersion: 2, capabilities: {},
+      case "initialize": {
+        // The backend sends every running Session's state once a client asks for runtime changes.
+        const meta = (params._meta as { clawcode?: { sessionRuntime?: boolean } } | undefined)?.clawcode;
+        this.runtimeWatched = meta?.sessionRuntime === true;
+        this.respond(id, { protocolVersion: 2, capabilities: {},
           authMethods: this.authMethods.map(({ id: method, name, description }) => ({ type: "agent", methodId: method, name, description })) });
+        // Like the backend, the states follow the response.
+        if (this.runtimeWatched) for (const sessionId of this.running) this.announceRuntime(sessionId);
+        return;
+      }
       case "auth/login": {
         const code = this.signInCode;
         if (code === undefined) return this.respond(id, {});

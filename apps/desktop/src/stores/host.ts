@@ -31,6 +31,8 @@ const NAMESPACE = "clawcode";
 
 /** The product method that reports whether a Session is running a turn. */
 const SESSION_RUNTIME = `_${NAMESPACE}/session/runtime`;
+/** The product notification that any Session on the host started or stopped running. */
+const SESSION_RUNTIME_CHANGED = `_${NAMESPACE}/session/runtime_changed`;
 
 /** A stable empty selection for a Session whose host has not advertised settings. */
 const EMPTY_CONFIG: readonly SessionConfigSelect[] = [];
@@ -93,10 +95,8 @@ export type HostStore = Readonly<{
   configPending: (sessionId: SessionId) => boolean;
   /** Applies one advertised choice and rejects if the host could not confirm the change. */
   setSessionConfig: (sessionId: SessionId, configId: string, value: string) => Promise<void>;
-  /** Whether a Session is running a turn. */
+  /** Whether a Session is running a turn, including Sessions this connection never opened (subagents). */
   running: (sessionId: SessionId) => boolean;
-  /** Asks the host whether a Session runs, without attaching it; for Sessions this connection never opened. */
-  queryRunning: (sessionId: SessionId) => Promise<boolean>;
   /** The oldest approval a Session is waiting for. */
   permissionFor: (sessionId: SessionId) => PermissionPrompt | undefined;
   /** Asks still accepting an answer, excluding replies already in the host's queue. */
@@ -194,8 +194,20 @@ export function createHostStore(
     return draft;
   };
   const configWrites = signal<ReadonlySet<SessionId>>(new Set());
-  // Sessions whose transcript was replayed on this connection.
+  // Sessions whose transcript was replayed on this connection. `attachedIds` mirrors it for `running()`, which reads
+  // a streamed Session's own state updates; the plain set keeps the open flow free of reactive reads.
   const attached = new Set<SessionId>();
+  const attachedIds = signal<ReadonlySet<SessionId>>(new Set());
+  /** Marks a Session as streamed on this connection. */
+  const attach = (sessionId: SessionId) => {
+    attached.add(sessionId);
+    attachedIds.set(new Set(attached));
+  };
+  /** Marks a Session as no longer streamed (its replay restarts). */
+  const detach = (sessionId: SessionId) => {
+    if (!attached.delete(sessionId)) return;
+    attachedIds.set(new Set(attached));
+  };
   const opening = new Map<SessionId, Promise<void>>();
   const replying = signal<ReadonlyMap<SessionId, ReadonlySet<string>>>(new Map());
   let hasCache = false;
@@ -220,6 +232,23 @@ export function createHostStore(
     () => new Set([...sessionWorkspaces()].flatMap(([sessionId, session]) => (session.running ? [sessionId] : []))),
     { equals: (left, right) => left.size === right.size && [...left].every((sessionId) => right.has(sessionId)) },
   );
+  // Every Session the host reports running, opened here or not: the host sends each one's current state after
+  // `initialize`, then every start and stop. Opened Sessions also follow their own `state_update`s.
+  const hostRunning = signal<ReadonlySet<SessionId>>(new Set());
+  /** Applies one runtime change; an invalid one is ignored. */
+  const applyRuntimeChange = (params: unknown) => {
+    const change = AcpProtocol.record(params);
+    if (typeof change?.sessionId !== "string" || typeof change.running !== "boolean") return;
+    const sessionId = change.sessionId as SessionId;
+    const running = change.running;
+    hostRunning.update((current) => {
+      if (current.has(sessionId) === running) return current;
+      const next = new Set(current);
+      if (running) next.add(sessionId);
+      else next.delete(sessionId);
+      return next;
+    });
+  };
 
   /** Applies one workspace action. */
   const dispatch = (action: WorkspaceAction) => workspace.set(reduceWorkspace(workspace(), action));
@@ -251,6 +280,7 @@ export function createHostStore(
       // After it was ready, its Sessions stay readable offline; before, the host never started.
       phase.set({ kind: hasCache ? "offline" : "failed", failure: { cause: "stopped", detail: reason } });
       dispatch({ type: "sessions/stopped" });
+      hostRunning.set(new Set());
     },
   });
 
@@ -284,7 +314,7 @@ export function createHostStore(
 
   const router: SessionUpdateRouter = new SessionUpdateRouter(NAMESPACE, { getState: () => workspace(), dispatch }, {
     branch: (sessionId) => {
-      attached.delete(sessionId);
+      detach(sessionId);
       return openSession(sessionId);
     },
     runtime: (sessionId) => readRuntime(sessionId, router.branchVersion(sessionId)),
@@ -293,6 +323,7 @@ export function createHostStore(
 
   /** Routes a `session/update` notification (a batch expanded) into the workspace. */
   const applyNotification = (notification: AcpNotification) => {
+    if (notification.method === SESSION_RUNTIME_CHANGED) return applyRuntimeChange(notification.params);
     if (notification.method !== AcpProtocol.methods.sessionUpdate) return;
     const update = AcpProtocol.decodeRecord(notification.params, "session/update") as SessionUpdateNotification;
     router.applyMany(AcpProtocol.expandSessionUpdateBatch(update, NAMESPACE));
@@ -410,7 +441,7 @@ export function createHostStore(
           info: { name: "clawcode-desktop", version: "0.1.0" },
           // Sign-ins show their device code through a URL elicitation.
           capabilities: { elicitation: { url: {} } },
-          _meta: { [NAMESPACE]: { sessionUpdateBatch: { version: 1 }, toolCallHistory: true } },
+          _meta: { [NAMESPACE]: { sessionUpdateBatch: { version: 1 }, toolCallHistory: true, sessionRuntime: true } },
         },
         { timeoutMs },
       );
@@ -439,7 +470,7 @@ export function createHostStore(
     if (router.branchVersion(sessionId) !== branch) return;
     if (attached.has(sessionId) && workspace().sessionWorkspaces.get(sessionId)?.running) return;
     // Idle Sessions replay on every open: another client may have changed the transcript.
-    attached.delete(sessionId);
+    detach(sessionId);
     await router.replay(sessionId, async (history) => {
       await connection.request(AcpProtocol.methods.sessionResume, {
         sessionId, cwd: session.cwd, replayFrom: { type: "start" },
@@ -476,7 +507,7 @@ export function createHostStore(
         }
       }
     });
-    if (router.branchVersion(sessionId) === branch) attached.add(sessionId);
+    if (router.branchVersion(sessionId) === branch) attach(sessionId);
   };
 
   /** Shares an in-flight replay across navigation, reconnect and new-Session callbacks. */
@@ -569,7 +600,7 @@ export function createHostStore(
         // A full replay plus its pending queue distinguishes a removed ask from a temporarily queued answer.
         if (phase().kind === "ready" && openQuestions(sessionWorkspaces().get(sessionId)?.interactions ?? initialInteractions)
           .some((question) => requested.has(questionId(question.key)))) {
-          attached.delete(sessionId);
+          detach(sessionId);
           await openSession(sessionId);
         }
         throw new Error(t("interactions.closed"));
@@ -715,15 +746,9 @@ export function createHostStore(
         });
       }
     },
-    running: (sessionId) => runningIds().has(sessionId),
-    queryRunning: async (sessionId) => {
-      const result = AcpProtocol.record(await connection.request<unknown>(SESSION_RUNTIME, { sessionId }, { timeoutMs }));
-      // Same validation as `readRuntime`: a reply about another Session is not an answer.
-      if (typeof result?.running !== "boolean" || (result.sessionId !== undefined && result.sessionId !== sessionId)) {
-        throw new Error("Invalid session runtime snapshot");
-      }
-      return result.running;
-    },
+    // A Session's own state updates count whenever they say it runs (also mid-replay). An attached Session ignores the
+    // host's runtime changes: they come on their own and would hold the composer busy past the turn's end.
+    running: (sessionId) => runningIds().has(sessionId) || (!attachedIds().has(sessionId) && hostRunning().has(sessionId)),
     permissionFor: (sessionId) => permissions().find((prompt) => prompt.sessionId === sessionId),
     openQuestions: (sessionId) => openQuestions(sessionWorkspaces().get(sessionId)?.interactions ?? initialInteractions),
     awaitsAnswer: (sessionId) => awaitingAnswers().has(sessionId),
@@ -771,7 +796,7 @@ export function createHostStore(
         // Branch only moves the cursor; the edited message then goes out as an ordinary prompt on the new branch.
         await connection.request<unknown>(`_${NAMESPACE}/session/branch`, { sessionId, entryId: entry.parentId, summarize: false }, { timeoutMs });
         // Replay before sending: a replay that started after the prompt would clear its live updates.
-        attached.delete(sessionId);
+        detach(sessionId);
         await openSession(sessionId);
       } catch (error: unknown) {
         dispatch({ type: "notice/added", notice: { id: `edit-${crypto.randomUUID()}`, sessionId, title: t("notice.editFailed"), description: messageOf(error) } });

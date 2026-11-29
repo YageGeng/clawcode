@@ -6,7 +6,6 @@ mod apps;
 mod connection;
 mod diff;
 mod editors;
-mod fonts;
 mod hosting;
 mod runtime;
 mod thread;
@@ -34,8 +33,7 @@ fn native(registry: &mut Registry) {
         .module::<about::AppDetails>()
         .module::<diff::SnapshotDiff>()
         .module::<editors::ExternalEditors>()
-        .module::<Folders>()
-        .module::<fonts::DesktopFonts>();
+        .module::<Folders>();
 }
 
 /// The system's folder chooser: TSX's own picker only picks files.

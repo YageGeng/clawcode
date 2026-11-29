@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use kernel::{EventSink, Kernel, SinkError};
 use protocol::{
     AgentEvent, AgentEventPayload, RunId, Sequence, SessionId,
-    SessionReplayItem,
+    SessionReplayItem, SessionRuntimeSnapshot,
 };
 use tokio::sync::broadcast;
 
@@ -197,7 +197,9 @@ struct ProjectionState {
 
 impl ProjectionState {
     /// Records a broadcast group so delivery waits, subscriptions, and resume snapshots agree.
-    fn record_broadcast(&mut self, group: &EventGroup) {
+    /// Returns whether the Session started or stopped running (left or reached Idle).
+    fn record_broadcast(&mut self, group: &EventGroup) -> bool {
+        let was_idle = self.foreground == ForegroundState::Idle;
         self.last_sequence = self.last_sequence.max(Some(group.sequence));
         for update in &group.updates {
             if let wire::SessionUpdate::StateUpdate(state) = update {
@@ -212,6 +214,24 @@ impl ProjectionState {
                 };
             }
         }
+        was_idle != (self.foreground == ForegroundState::Idle)
+    }
+}
+
+/// Tells every connection when one Session starts or stops running, including
+/// Sessions no connection watches (subagents, other windows' Sessions).
+struct RuntimeAnnouncer {
+    session_id: SessionId,
+    sender: broadcast::Sender<SessionRuntimeSnapshot>,
+}
+
+impl RuntimeAnnouncer {
+    /// Broadcasts the running flag `foreground` implies; no receiver is fine.
+    fn announce(&self, foreground: ForegroundState) {
+        let _send_result = self.sender.send(SessionRuntimeSnapshot {
+            session_id: self.session_id.clone(),
+            running: foreground != ForegroundState::Idle,
+        });
     }
 }
 
@@ -277,6 +297,8 @@ pub(crate) struct SessionProjection {
     state: Mutex<ProjectionState>,
     sender: broadcast::Sender<Arc<EventGroup>>,
     pub(crate) approval_peers: Arc<ApprovalPeers>,
+    /// Registry-wide running announcements; absent for standalone projections.
+    runtime: Option<RuntimeAnnouncer>,
 }
 
 impl SessionProjection {
@@ -287,6 +309,39 @@ impl SessionProjection {
             state: Mutex::new(ProjectionState::default()),
             sender,
             approval_peers: Arc::default(),
+            runtime: None,
+        }
+    }
+
+    /// Announces this Session's running changes on the registry-wide `sender`.
+    fn announcing(
+        mut self,
+        session_id: SessionId,
+        sender: broadcast::Sender<SessionRuntimeSnapshot>,
+    ) -> Self {
+        self.runtime = Some(RuntimeAnnouncer { session_id, sender });
+        self
+    }
+
+    /// Ends a removed projection's running state: no Idle group may follow
+    /// (a later one would start a fresh, already Idle projection), so clients
+    /// would otherwise show the Session running until they reconnect.
+    fn stop_running(&self) -> Result<(), ProjectionError> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_poison_error| ProjectionError::Poisoned)?;
+        let changed = state.foreground != ForegroundState::Idle;
+        state.foreground = ForegroundState::Idle;
+        self.announce_change(changed, state.foreground);
+        Ok(())
+    }
+
+    /// Announces a running change found while the state lock is held, so two
+    /// changes of one Session reach every connection in order.
+    fn announce_change(&self, changed: bool, foreground: ForegroundState) {
+        if changed && let Some(runtime) = &self.runtime {
+            runtime.announce(foreground);
         }
     }
 
@@ -341,11 +396,12 @@ impl SessionProjection {
                     journal.running = false;
                 }
             }
-            state.record_broadcast(&group);
+            let changed = state.record_broadcast(&group);
             // Broadcasting under the state lock lets subscribers split the stream
             // at an exact sequence. A missing receiver is expected while every
             // ACP transport is offline.
             let _send_result = self.sender.send(group);
+            self.announce_change(changed, state.foreground);
         }
         Ok(())
     }
@@ -631,8 +687,9 @@ impl SessionProjection {
             )])
             .build();
         let terminal = Arc::new(terminal);
-        state.record_broadcast(&terminal);
+        let changed = state.record_broadcast(&terminal);
         let _send_result = self.sender.send(terminal);
+        self.announce_change(changed, state.foreground);
         Ok(())
     }
 }
@@ -641,6 +698,8 @@ impl SessionProjection {
 pub(crate) struct ProjectionRegistry {
     kernel: Arc<Kernel>,
     sessions: Mutex<BTreeMap<SessionId, Arc<SessionProjection>>>,
+    /// Every Session's running changes, for each connection's runtime watcher.
+    runtime: broadcast::Sender<SessionRuntimeSnapshot>,
 }
 
 /// Routes delegated and reporter runs into the same ACP recovery projection.
@@ -659,10 +718,60 @@ impl kernel::SessionEventSinks for ProjectionSinks {
 impl ProjectionRegistry {
     /// Creates an empty projection registry for one shared Kernel.
     pub(crate) fn new(kernel: Arc<Kernel>) -> Self {
+        // Changes are two per Run; a lagging connection is told to re-query.
+        let (runtime, _receiver) = broadcast::channel(1024);
         Self {
             kernel,
             sessions: Mutex::new(BTreeMap::new()),
+            runtime,
         }
+    }
+
+    /// Subscribes to every Session's running changes, then reads each
+    /// projected Session's current state. Changes after the read also reach
+    /// the receiver, so a connection that sends the snapshot first and then
+    /// the changes ends on every Session's latest state.
+    pub(crate) fn watch_runtime(
+        &self,
+    ) -> Result<
+        (
+            broadcast::Receiver<SessionRuntimeSnapshot>,
+            Vec<SessionRuntimeSnapshot>,
+        ),
+        ProjectionError,
+    > {
+        let receiver = self.runtime.subscribe();
+        Ok((receiver, self.runtime_snapshot()?))
+    }
+
+    /// Reads whether each projected Session is running; a Session without a
+    /// projection has not run in this process.
+    pub(crate) fn runtime_snapshot(
+        &self,
+    ) -> Result<Vec<SessionRuntimeSnapshot>, ProjectionError> {
+        let projections = self
+            .sessions
+            .lock()
+            .map_err(|_poison_error| ProjectionError::Poisoned)?
+            .iter()
+            .map(|(session_id, projection)| {
+                (session_id.clone(), Arc::clone(projection))
+            })
+            .collect::<Vec<_>>();
+        projections
+            .into_iter()
+            .map(|(session_id, projection)| {
+                let foreground = projection
+                    .state
+                    .lock()
+                    .map_err(|_poison_error| ProjectionError::Poisoned)?
+                    .foreground;
+                Ok(SessionRuntimeSnapshot {
+                    session_id,
+                    running: foreground != ForegroundState::Idle,
+                })
+            })
+            .collect()
     }
 
     /// Creates a connection-independent event sink for one Session.
@@ -769,8 +878,9 @@ impl ProjectionRegistry {
             .lock()
             .map_err(|_poison_error| ProjectionError::Poisoned)?
             .remove(session_id);
-        if removed.is_some() {
+        if let Some(removed) = removed {
             tracing::info!("removed ACP projection for Session {}", session_id);
+            removed.stop_running()?;
         }
         Ok(())
     }
@@ -814,9 +924,12 @@ impl ProjectionRegistry {
             .lock()
             .map_err(|_poison_error| ProjectionError::Poisoned)?;
         Ok(Arc::clone(
-            sessions
-                .entry(session_id.clone())
-                .or_insert_with(|| Arc::new(SessionProjection::new(256))),
+            sessions.entry(session_id.clone()).or_insert_with(|| {
+                Arc::new(
+                    SessionProjection::new(256)
+                        .announcing(session_id.clone(), self.runtime.clone()),
+                )
+            }),
         ))
     }
 }
@@ -1217,6 +1330,119 @@ mod tests {
             }
             None => Arc::new(builder.build()),
         }
+    }
+
+    /// Builds one group that reports `state` for the running announcement tests.
+    fn state_group(sequence: u64, state: wire::StateUpdate) -> Arc<EventGroup> {
+        Arc::new(
+            EventGroup::builder()
+                .sequence(Sequence::try_from(sequence).expect("sequence"))
+                .metadata(wire::Meta::default())
+                .updates(vec![wire::SessionUpdate::StateUpdate(state)])
+                .build(),
+        )
+    }
+
+    /// Every connection learns when any Session starts or stops running, once
+    /// per change, and a new watcher starts from each Session's current state.
+    #[tokio::test]
+    async fn announces_running_changes_of_every_session() {
+        let root = tempfile::tempdir().expect("store root");
+        let registry = ProjectionRegistry::new(projection_kernel(root.path()));
+        let child = SessionId::try_from("child").expect("Session id");
+        let (mut changes, current) =
+            registry.watch_runtime().expect("first watcher");
+        assert!(current.is_empty());
+
+        let projection = registry.projection(&child).expect("projection");
+        let running =
+            || wire::StateUpdate::Running(wire::RunningStateUpdate::new());
+        projection
+            .append_group(state_group(1, running()), Vec::new())
+            .expect("start");
+        // A second running report and an approval wait do not change whether it runs.
+        projection
+            .append_group(state_group(2, running()), Vec::new())
+            .expect("still running");
+        projection
+            .append_group(
+                state_group(
+                    3,
+                    wire::StateUpdate::RequiresAction(
+                        wire::RequiresActionStateUpdate::new(),
+                    ),
+                ),
+                Vec::new(),
+            )
+            .expect("approval");
+        let started = changes.recv().await.expect("start announced");
+        assert_eq!(
+            (started.session_id.clone(), started.running),
+            (child.clone(), true)
+        );
+
+        let (_late, current) = registry.watch_runtime().expect("late watcher");
+        assert_eq!(
+            current
+                .iter()
+                .map(|snapshot| (snapshot.session_id.clone(), snapshot.running))
+                .collect::<Vec<_>>(),
+            vec![(child.clone(), true)]
+        );
+
+        projection
+            .append_group(
+                state_group(
+                    4,
+                    wire::StateUpdate::Idle(wire::IdleStateUpdate::new()),
+                ),
+                Vec::new(),
+            )
+            .expect("settle");
+        let settled = changes.recv().await.expect("stop announced");
+        assert_eq!((settled.session_id, settled.running), (child, false));
+        assert_eq!(
+            changes.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty),
+            "one announcement per change"
+        );
+    }
+
+    /// A Session whose projection is dropped while it runs reads as stopped,
+    /// since no Idle group can follow on the dropped projection.
+    #[test]
+    fn removing_a_running_projection_announces_it_stopped() {
+        let root = tempfile::tempdir().expect("store root");
+        let registry = ProjectionRegistry::new(projection_kernel(root.path()));
+        let session = SessionId::try_from("closed").expect("Session id");
+        let (mut changes, _current) =
+            registry.watch_runtime().expect("watcher");
+        registry
+            .projection(&session)
+            .expect("projection")
+            .append_group(
+                state_group(
+                    1,
+                    wire::StateUpdate::Running(wire::RunningStateUpdate::new()),
+                ),
+                Vec::new(),
+            )
+            .expect("start");
+        assert!(changes.try_recv().expect("start announced").running);
+
+        registry.remove(&session).expect("remove");
+        let stopped = changes.try_recv().expect("stop announced");
+        assert_eq!(
+            (stopped.session_id, stopped.running),
+            (session.clone(), false)
+        );
+        // An idle projection is dropped quietly.
+        registry.projection(&session).expect("fresh projection");
+        registry.remove(&session).expect("remove idle");
+        assert_eq!(
+            changes.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        );
     }
 
     /// One projected Kernel event is broadcast identically to every watcher.

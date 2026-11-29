@@ -85,6 +85,10 @@ impl ProductIdentity {
     /// ACP v2 extension notification for an updated MCP Session snapshot revision.
     pub const ACP_MCP_UPDATE_NOTIFICATION: &str = "_clawcode/mcp/update";
 
+    /// ACP v2 extension notification for a Session that started or stopped running.
+    pub const ACP_SESSION_RUNTIME_NOTIFICATION: &str =
+        "_clawcode/session/runtime_changed";
+
     /// Prefix used by product-specific environment variables.
     pub const CONFIG_ENV_PREFIX: &str = "CLAW_";
 

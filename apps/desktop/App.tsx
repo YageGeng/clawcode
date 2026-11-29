@@ -8,7 +8,6 @@ import { createHostStore, LOCAL_HOST } from "./src/stores/host";
 import { RemoteStore } from "./src/stores/remote";
 import { createSettingsStore } from "./src/stores/settings";
 import { NativeTransport } from "./src/transport/native";
-import { configureDesktopFonts } from "./src/ui/fonts";
 
 /** The app's root: owns the stores, this computer's host and the in-process backend behind it. */
 function App() {
@@ -33,5 +32,4 @@ function App() {
   return <Shell store={store} settings={settings} remote={remote} />;
 }
 
-configureDesktopFonts();
 mount(App);

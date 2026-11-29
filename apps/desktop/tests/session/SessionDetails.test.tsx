@@ -19,6 +19,17 @@ test("a_wide_session_shows_the_details_card_with_host_and_relations", async () =
   expect(app.shows("text:Forked from")).toBe(false);
 });
 
+test("subagent_rows_follow_runs_that_start_and_finish_while_the_card_is_open", async () => {
+  const app = await open("../entries/session-details.tsx", WIDE);
+  await app.waitFor("label:Ada, running");
+  expect(app.shows("label:Bo, running")).toBe(false);
+  await app.type("label:Message", "Hand Bo the grammar");
+  await app.keyboard.press("enter");
+  await app.waitFor("label:Bo, running");
+  expect(app.shows("label:Ada, running")).toBe(false);
+  expect(app.shows("text:Related sessions · 1 running")).toBe(true);
+});
+
 test("a_medium_session_moves_the_transcript_aside_to_show_the_card", async () => {
   const app = await open("../entries/session-details.tsx", { ...DESKTOP, width: 1400 });
   await app.waitFor("text:Forked from");

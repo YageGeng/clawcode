@@ -12,7 +12,7 @@ use protocol::{
     AcpPendingMessageRemoveParameters, AcpPendingMessagesParameters,
     AcpQuestionDismissParameters, AcpSessionParameters, AcpSkillParameters,
     AcpUserBashParameters, CheckpointDiffParameters, CheckpointsParameters,
-    McpSessionRevisionNotification, ProductIdentity,
+    McpSessionRevisionNotification, ProductIdentity, SessionRuntimeSnapshot,
     TrajectoryContentParameters, TrajectoryParameters,
     WorkspaceChangesParameters, WorkspaceDiffParameters,
     WorkspaceListDirParameters, WorkspacePathParameters,
@@ -70,6 +70,46 @@ impl JsonRpcMessage for AcpMcpUpdateNotification {
 }
 
 impl JsonRpcNotification for AcpMcpUpdateNotification {}
+
+/// Product-scoped notification that one Session started or stopped running.
+#[derive(Debug, Clone)]
+pub(crate) struct AcpSessionRuntimeNotification(
+    pub(crate) SessionRuntimeSnapshot,
+);
+
+impl JsonRpcMessage for AcpSessionRuntimeNotification {
+    /// Matches only the product Session runtime notification.
+    fn matches_method(method: &str) -> bool {
+        method == ProductIdentity::ACP_SESSION_RUNTIME_NOTIFICATION
+    }
+
+    /// Returns the product Session runtime notification method.
+    fn method(&self) -> &'static str {
+        ProductIdentity::ACP_SESSION_RUNTIME_NOTIFICATION
+    }
+
+    /// Serializes the runtime snapshot as the notification parameters.
+    fn to_untyped_message(
+        &self,
+    ) -> Result<UntypedMessage, agent_client_protocol::Error> {
+        UntypedMessage::new(self.method(), &self.0)
+    }
+
+    /// Parses one runtime snapshot.
+    fn parse_message(
+        method: &str,
+        params: &serde_json::Value,
+    ) -> Result<Self, agent_client_protocol::Error> {
+        if !Self::matches_method(method) {
+            return Err(agent_client_protocol::Error::method_not_found());
+        }
+        serde::Deserialize::deserialize(params)
+            .map(Self)
+            .map_err(invalid_parameters)
+    }
+}
+
+impl JsonRpcNotification for AcpSessionRuntimeNotification {}
 
 /// One product-scoped ACP request that preserves method-specific JSON parameters.
 #[derive(Debug, Clone)]

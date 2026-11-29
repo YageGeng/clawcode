@@ -40,10 +40,9 @@ type ActivitySource = Readonly<{
 }>;
 
 /**
- * Whether a subagent is working: running on this connection, reported running by the host's runtime query
- * (`queried`, for subagents never opened here), or waiting on an approval or an answer.
+ * Whether a subagent is working: running (the host reports every Session's runs, opened here or not), or waiting on
+ * an approval or an answer.
  */
-export function subagentActivity(host: ActivitySource, queried: ReadonlySet<SessionId>): (sessionId: SessionId) => boolean {
-  return (sessionId) => queried.has(sessionId) || host.running(sessionId) || host.permissionFor(sessionId) !== undefined
-    || host.awaitsAnswer(sessionId);
+export function subagentActivity(host: ActivitySource): (sessionId: SessionId) => boolean {
+  return (sessionId) => host.running(sessionId) || host.permissionFor(sessionId) !== undefined || host.awaitsAnswer(sessionId);
 }
